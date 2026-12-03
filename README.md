@@ -29,14 +29,36 @@ correction, query expansion, and a blended cross-encoder reranker.
 └── pytest.ini                  Existing test discovery configuration
 ```
 
-## Local startup
+## Setup from a fresh checkout
 
-From the repository root, with MongoDB running and the project virtual environment
-and model weights prepared using [the backend setup guide](docs/backend.md),
-and the prepared Amazon catalog imported into MongoDB:
+Use Python 3.11 and Node.js 20.9 or newer. MongoDB is required to serve the app.
+The offline evaluation runs from the prepared data and local model weights.
+
+From the repository root, download and prepare the Amazon ESCI catalog
+and its validation and test splits:
 
 ```sh
 cd backend
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m src.semantic.download_esci
+python -m src.semantic.prepare_esci --pairs 20000 --validation-queries 200 --test-queries 200 --seed 42
+```
+
+Follow the [Colab training guide](docs/colab-training.md) to generate the bundle,
+train the encoder, and export the weights. Follow the [backend model setup](docs/backend.md#prepare-data-and-models)
+to put the encoder and reranker weights in place. Keep the MongoDB import for
+the serving steps below.
+
+### Run the app
+
+From `backend/`, copy the environment template, configure your MongoDB connection and encoder path in `.env`, and start
+MongoDB before importing the catalog:
+
+```sh
+cp .env.example .env
+# Set MONGO_URI in .env and point SEMANTIC_MODEL_PATH at the installed encoder.
 .venv/bin/python scripts/import_catalog.py
 sh scripts/start_backend.sh
 ```
@@ -45,12 +67,14 @@ In another terminal, from the repository root:
 
 ```sh
 cd frontend
+npm ci
+cp .env.example .env.local
+# Fill in the Clerk development keys in .env.local for app sign-in.
 npm run dev:frontend
 ```
 
-Backend: `http://127.0.0.1:8000`. The frontend prints its URL when it starts. Alternatively, `npm run dev` from
-`frontend/` starts both services; use it instead of the two separate commands.
-First backend startup builds product vectors; later startups reuse the index.
+The API uses port 8000. The frontend prints its URL at startup. The first
+backend startup builds the product vectors. Later runs reuse the local index.
 
 ## Search flow
 
@@ -61,14 +85,12 @@ combines keyword and semantic rankings.
 
 Interactive API documentation: `http://127.0.0.1:8000/docs`.
 
-## Colab files
+## Model artifacts
 
-The local downloader, preparation script, training script, and notebook have been
-removed. Existing
-uploaded Colab ZIPs keep their own code. The bundle generator remains, but requires
-`backend/src/semantic/train_data.py` to be restored before rebuilding a training
-package. Recreate the notebook when needed. Evaluation tools remain available locally; rebuilding prepared data requires
-restoring the preparation script.
+The dataset and model weights are generated locally or in Colab. Keep the
+prepared split and the model export from the same run when comparing numbers.
+See the [Colab guide](docs/colab-training.md) for packaging, training, and
+optional reranker fine-tuning.
 
 ## Documentation
 
@@ -113,19 +135,29 @@ still fails.
 
 992 test queries (200 clean, 792 with one synthetic typo) over 42,617 products; latency measured on 2 CPU threads.
 
-The stages run the same `ProductSearch` code that serves requests. The only
-difference is semantic retrieval, which uses an exact in-memory search over the
-same embeddings instead of Atlas, so no database is needed. Rebuild the report
-after changing models or ranking:
+### Reproduce the report
+
+Run from `backend/` with the environment, prepared dataset, and weights from
+the setup above. Set the model paths to the directories you installed. These
+examples use the encoder layout from the backend setup guide.
 
 ```sh
-cd backend
-.venv/bin/python scripts/evaluate_quality.py             # full test split
-.venv/bin/python scripts/evaluate_quality.py --limit 50  # quick check
+export SEMANTIC_MODEL_PATH=models/esci-minilm-20k
+export RERANKER_MODEL_PATH=models/ms-marco-MiniLM-L6-v2
+.venv/bin/python scripts/evaluate_quality.py --split test --threads 2 --limit 50 --output /tmp/esci-quality-smoke.json
+.venv/bin/python scripts/evaluate_quality.py --split test --threads 2
+.venv/bin/python scripts/error_analysis.py --run
 ```
 
-The script writes `backend/quality/quality_report.json` (committed, served by
-`GET /api/quality`) and caches product embeddings under `backend/indexes/quality/`.
+The first command is a 50-query smoke run. The second regenerates
+[quality_report.json](backend/quality/quality_report.json), the full test split
+used by the dashboard. The third reruns the [validation error analysis](docs/error-analysis.md)
+and updates [error_analysis.json](backend/quality/error_analysis.json) and its
+figures. The offline evaluator uses in-memory vector retrieval over the same
+embeddings and does not require MongoDB. Compare the ranking scores with the
+committed reports. Exact scores require matching weights, splits, and ranking
+settings. Latency also depends on the machine and its runtime versions.
+
 The dashboard shows pointwise 95% percentile intervals from 5,000 bootstrap resamples
 for ranking scores, paired score changes, and latency summaries. A query family keeps
 the clean query and its typo variants together during resampling. Paired, two-sided
